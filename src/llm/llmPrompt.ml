@@ -110,10 +110,15 @@ let system_prompt sys (r : LlmTransSys.rendered) =
     only_if has_locations [
       "With control locations, reason on what holds at each location, \
        typically as (=> L3 ...)." ] ;
-    [ "Every candidate is checked by a solver, and one that is false or \
-       malformed is simply discarded: do not spend time re-checking the \
-       rules or the syntax. As soon as you have candidates that hold \
-       initially and are preserved by every transition, give your answer." ;
+    [ "Kind 2 proves every candidate itself, with its own solvers, before \
+       using it. A candidate that is false, not provable or malformed is \
+       simply discarded, and nothing you answer can make Kind 2 accept a \
+       property that does not hold. So you do not need to justify a \
+       candidate or be certain of it: a plausible candidate is worth \
+       giving. Do not prove candidates in full and do not re-check the \
+       rules or the syntax. As soon as you have candidates that seem to \
+       hold initially and to be preserved by every transition, give your \
+       answer." ;
       "Answer with 1 to 5 distinct candidate invariants, one per line, each \
        a Boolean SMT-LIB term, with no explanation and no numbering. A \
        single strong candidate is enough." ;
