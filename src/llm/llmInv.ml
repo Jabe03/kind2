@@ -63,7 +63,7 @@ let opt_int = function Some i -> string_of_int i | None -> "?"
    it. Returns the path of the Markdown file. *)
 (* Also writes, next to the record, the request body exactly as it was sent
    ([request], absent for a replay) and the server's raw answer. *)
-let record ~dir ~prop ~(prompt : Prompt.t) ~request ~checking result =
+let record ~dir ~prop ~round ~(prompt : Prompt.t) ~request ~checking result =
   mkdir_p dir ;
   let base =
     Filename.concat dir
@@ -74,6 +74,7 @@ let record ~dir ~prop ~(prompt : Prompt.t) ~request ~checking result =
     let p fmt = Printf.fprintf oc fmt in
     p "# LLMINV exchange: %s\n\n" prop ;
     p "- input: %s\n" (Flags.input_file ()) ;
+    p "- round: %d\n" round ;
     p "- model: %s at %s\n" (Flags.Llm.model ()) (Flags.Llm.endpoint ()) ;
     p "- num_ctx: %d, estimated prompt tokens: %d\n"
       (Flags.Llm.num_ctx ()) prompt.approx_tokens ;
@@ -172,25 +173,34 @@ let main in_sys param sys =
     KEvent.recv () |> KEvent.update_trans_sys in_sys param sys |> ignore
   in
 
-  let ask analysis prop =
+  (* One request about [prop], the [round]-th. From the second on, the
+     prompt also tells how the earlier candidates were checked. *)
+  let ask ~round (base_prompt : Prompt.t) session prop =
     let name = prop.Property.prop_name in
-    let prompt = Prompt.mk in_sys analysis sys prop in
-    if Flags.Llm.print_ts () = `Normal then
-      eprint "\n===== LLMINV: %s =====\n%s\n" name prompt.user ;
-    let num_ctx = Flags.Llm.num_ctx () in
-    if prompt.approx_tokens > num_ctx then
-      Printf.sprintf
-        "LLMINV: the prompt for %s is about %d tokens, more than \
-         --llm_num_ctx %d; the model will not see its beginning."
-        name prompt.approx_tokens num_ctx
-      |> say L_warn ;
-    Printf.sprintf "LLMINV: asking %s about %s (about %d tokens)"
-      (Flags.Llm.model ()) name prompt.approx_tokens
-    |> say L_note ;
-    let session =
-      LlmStream.create ~interval:(Flags.Llm.check_interval ())
-        in_sys sys prop prompt.rendered
+    LlmStream.new_round session ;
+    let prompt =
+      match LlmStream.feedback session with
+      | "" -> base_prompt
+      | feedback ->
+        { base_prompt with
+          user = base_prompt.user ^ "\n\n" ^ feedback ;
+          approx_tokens =
+            base_prompt.approx_tokens + String.length feedback / 2 }
     in
+    let num_ctx = Flags.Llm.num_ctx () in
+    if round = 1 then (
+      if Flags.Llm.print_ts () = `Normal then
+        eprint "\n===== LLMINV: %s =====\n%s\n" name prompt.user ;
+      if prompt.approx_tokens > num_ctx then
+        Printf.sprintf
+          "LLMINV: the prompt for %s is about %d tokens, more than \
+           --llm_num_ctx %d; the model will not see its beginning."
+          name prompt.approx_tokens num_ctx
+        |> say L_warn
+    ) ;
+    Printf.sprintf "LLMINV: asking %s about %s, round %d (about %d tokens)"
+      (Flags.Llm.model ()) name round prompt.approx_tokens
+    |> say L_note ;
     (* Candidates are checked as they arrive, and the request stops when the
        property is proved. A failure to check never ends the engine. *)
     let checking f =
@@ -203,7 +213,11 @@ let main in_sys param sys =
         say L_warn
           ("LLMINV: candidate checking failed: " ^ Printexc.to_string e)
     in
+    (* Text received so far, for the record of an interrupted request *)
+    let got_thinking = Buffer.create 4096 and got_content = Buffer.create 1024 in
     let on_text ~thinking ~content =
+      Buffer.add_string got_thinking thinking ;
+      Buffer.add_string got_content content ;
       checking (fun () ->
         LlmStream.feed session ~thinking ~content ;
         LlmStream.maybe_check session)
@@ -223,7 +237,28 @@ let main in_sys param sys =
                 ~think:(Flags.Llm.think ())
                 ~system:prompt.system ~user:prompt.user)
     in
+    let write_record result =
+      let checking = LlmStream.summary session in
+      KEvent.log L_info "@[<v>LLMINV: candidates for %s:@,%s@]" name checking ;
+      let dir = Flags.Llm.log_dir () in
+      try Some (record ~dir ~prop:name ~round ~prompt ~request ~checking result)
+      with Sys_error msg ->
+        KEvent.log L_warn "LLMINV: cannot write to %s: %s" dir msg ;
+        None
+    in
+    let start = Unix.gettimeofday () in
+    (* When Kind 2 ends during the request (timeout, property proved by
+       another engine), the record keeps what the model produced so far. *)
+    let interrupted () =
+      let thinking = Buffer.contents got_thinking in
+      Ok { Client.content = Buffer.contents got_content ;
+           thinking = (if thinking = "" then None else Some thinking) ;
+           prompt_tokens = None ; completion_tokens = None ;
+           done_reason = Some "interrupted" ; server_seconds = None ;
+           wall_seconds = Unix.gettimeofday () -. start ; raw = "" }
+    in
     let result =
+      try
       Fun.protect ~finally:(fun () -> LlmStream.close session) (fun () ->
         let result =
           try
@@ -253,16 +288,12 @@ let main in_sys param sys =
               with Client.Stop -> () )
           | _ -> () ) ;
         result)
+      with e ->
+        let bt = Printexc.get_raw_backtrace () in
+        ( try ignore (write_record (interrupted ())) with _ -> () ) ;
+        Printexc.raise_with_backtrace e bt
     in
-    let checking = LlmStream.summary session in
-    KEvent.log L_info "@[<v>LLMINV: candidates for %s:@,%s@]" name checking ;
-    let dir = Flags.Llm.log_dir () in
-    let path =
-      try Some (record ~dir ~prop:name ~prompt ~request ~checking result)
-      with Sys_error msg ->
-        KEvent.log L_warn "LLMINV: cannot write to %s: %s" dir msg ;
-        None
-    in
+    let path = write_record result in
     let where = match path with Some p -> ", recorded in " ^ p | None -> "" in
     match result with
     | Ok r ->
@@ -311,15 +342,62 @@ let main in_sys param sys =
       raise Server_unavailable
   in
 
-  let rec loop analysis = function
-    | [] -> ()
-    | prop :: rest ->
-      poll () ;
-      (* Skip properties settled by other engines in the meantime. *)
+  (* Rounds of requests: each round asks once about every property still
+     unknown, so that no property waits for all the rounds of another. A
+     property stops being asked about when it is settled, by this engine or
+     another, after --llm_rounds requests, or after [max_idle] requests in a
+     row without a new candidate. A replayed answer is read once. *)
+  let max_rounds =
+    if Flags.Llm.replay () <> None then 1 else Flags.Llm.rounds ()
+  in
+  let max_idle = 2 in
+  let settled prop =
+    Property.prop_status_known
+      (TransSys.get_prop_status sys prop.Property.prop_name)
+  in
+  let loop analysis props =
+    (* Prompt and session of a property, made when first asked about *)
+    let states = Hashtbl.create 7 in
+    let state prop =
       let name = prop.Property.prop_name in
-      if Property.prop_status_known (TransSys.get_prop_status sys name)
-      then loop analysis rest
-      else (ask analysis prop ; loop analysis rest)
+      match Hashtbl.find_opt states name with
+      | Some s -> s
+      | None ->
+        let prompt = Prompt.mk in_sys analysis sys prop in
+        let session =
+          LlmStream.create ~interval:(Flags.Llm.check_interval ())
+            in_sys sys prop prompt.rendered
+        in
+        Hashtbl.replace states name (prompt, session) ;
+        prompt, session
+    in
+    let rec rounds round active =
+      if active <> [] && (max_rounds <= 0 || round <= max_rounds) then (
+        let active =
+          List.filter_map (fun (prop, idle) ->
+            poll () ;
+            (* Settled by other engines in the meantime *)
+            if settled prop then None
+            else (
+              let prompt, session = state prop in
+              ask ~round prompt session prop ;
+              if LlmStream.proved session || settled prop then None
+              else if LlmStream.distinct_this_round session > 0 then
+                Some (prop, 0)
+              else if idle + 1 >= max_idle then (
+                Printf.sprintf
+                  "LLMINV: no new candidate for %s in %d requests in a row: \
+                   no more requests about it"
+                  prop.Property.prop_name max_idle
+                |> say L_note ;
+                None)
+              else Some (prop, idle + 1)
+            )) active
+        in
+        rounds (round + 1) active
+      )
+    in
+    rounds 1 (List.map (fun p -> p, 0) props)
   in
 
   let check analysis =

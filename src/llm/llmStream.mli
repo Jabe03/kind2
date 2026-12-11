@@ -21,7 +21,7 @@
 
     @author Kind 2 development team *)
 
-(** The candidates of one request for one property, and the solvers that
+(** The candidates of the requests for one property, and the solvers that
     check them. *)
 type 'a t
 
@@ -47,8 +47,21 @@ val maybe_check : ?force:bool -> 'a t -> unit
 (** Whether the property was proved. *)
 val proved : 'a t -> bool
 
-(** Release the solvers. *)
+(** Release the solvers. The session can still be used: solvers are created
+    again when needed. *)
 val close : 'a t -> unit
+
+(** Start reading a new request for the same property. Statistics and
+    timeline start over; the candidates seen, their verdicts, the pool and
+    the invariants proved are kept, so that no candidate is checked twice. *)
+val new_round : 'a t -> unit
+
+(** Number of candidates of the current request not seen before. *)
+val distinct_this_round : 'a t -> int
+
+(** How the candidates of the requests so far were checked, as a Markdown
+    section for the next request, or [""] if there were none. *)
+val feedback : 'a t -> string
 
 (** Statistics and timeline, as Markdown. *)
 val summary : 'a t -> string

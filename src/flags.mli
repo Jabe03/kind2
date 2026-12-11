@@ -842,6 +842,9 @@ module Llm : sig
   (** Maximal number of tokens generated for one request. *)
   val max_tokens : unit -> int
 
+  (** Maximal number of requests for one property, 0 for no limit. *)
+  val rounds : unit -> int
+
   (** Seconds between two checks of the candidates read so far. *)
   val check_interval : unit -> float
 

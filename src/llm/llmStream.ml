@@ -39,13 +39,26 @@
 module Lsd = LockStepDriver
 module TH = Term.TermHashtbl
 
+(* Why a candidate was dropped before the step check *)
+type dropped = Initially_false | Rejected_by_solver
+
 type 'a t = {
   in_sys : 'a InputSystem.t ;
   sys : TransSys.t ;
   prop : Property.t ;
   rendered : LlmTransSys.rendered ;
   interval : float ;
-  start : float ;
+  mutable start : float ;
+
+  (* What the model wrote for each candidate, in the order they came,
+     latest first, over all the rounds: the feedback of the next request *)
+  texts : string TH.t ;
+  mutable order : Term.t list ;
+  dropped : dropped TH.t ;
+  (* Terms the parser did not accept, with the reason, latest first *)
+  mutable unparsed : (string * string) list ;
+  (* Distinct candidates of this round *)
+  mutable distinct : int ;
 
   (* Text not yet cut into lines *)
   thinking_buf : Buffer.t ;
@@ -91,6 +104,8 @@ let create ~interval in_sys sys prop rendered =
   let now = Unix.gettimeofday () in
   {
     in_sys ; sys ; prop ; rendered ; interval ; start = now ;
+    texts = TH.create 97 ; order = [] ; dropped = TH.create 97 ;
+    unparsed = [] ; distinct = 0 ;
     thinking_buf = Buffer.create 4096 ; content_buf = Buffer.create 1024 ;
     seen_lines = Hashtbl.create 97 ; seen_fragments = Hashtbl.create 97 ;
     seen_terms = TH.create 97 ; sources = Hashtbl.create 3 ;
@@ -161,12 +176,16 @@ let pruning s =
    checker it broke is replaced. *)
 let holds_initially s term =
   s.base_queries <- s.base_queries + 1 ;
-  try Lsd.query_base s.in_sys (base s) [ term ] = None
+  try
+    let holds = Lsd.query_base s.in_sys (base s) [ term ] = None in
+    if not holds then TH.replace s.dropped term Initially_false ;
+    holds
   with
   | KEvent.Terminate as e -> raise e
   | e ->
     s.errors <- s.errors + 1 ;
     note s "solver rejected a candidate: %s" (Printexc.to_string e) ;
+    TH.replace s.dropped term Rejected_by_solver ;
     kill_base s ;
     false
 
@@ -205,12 +224,15 @@ let fragments_of_line key =
       not (List.exists (fun (q, _) -> normalize q = normalize t) quoted))
       whole
 
-let take_term s source term =
+let take_term s source text term =
   s.terms <- s.terms + 1 ;
   if Term.equal term Term.t_true || TH.mem s.seen_terms term then
     s.term_repeats <- s.term_repeats + 1
   else (
     TH.add s.seen_terms term source ;
+    TH.replace s.texts term text ;
+    s.order <- term :: s.order ;
+    s.distinct <- s.distinct + 1 ;
     Hashtbl.replace s.sources source
       (1 + Option.value ~default:0 (Hashtbl.find_opt s.sources source)) ;
     if s.first_candidate_at = None then
@@ -233,7 +255,12 @@ let take_line s line =
           Hashtbl.add s.seen_fragments fkey () ;
           let parsed = LlmCandidate.parse s.rendered s.sys fragment in
           s.rejected <- s.rejected + List.length parsed.rejected ;
-          List.iter (take_term s source) parsed.terms
+          (* Only what looks like a term is worth telling the model about,
+             not the words of a line of prose *)
+          List.iter (fun ((text, _) as r) ->
+            if String.length text > 1 && text.[0] = '(' then
+              s.unparsed <- r :: s.unparsed) parsed.rejected ;
+          List.iter (take_term s source (String.trim fragment)) parsed.terms
         )) (fragments_of_line key)
     )
   )
@@ -357,6 +384,96 @@ let maybe_check ?(force = false) s =
   && (force || Unix.gettimeofday () -. s.last_check >= s.interval)
   then check s
 
+(* {1 Rounds} *)
+
+(* Start the reading of a new request: the statistics and the timeline are
+   those of one request, while the candidates seen, their verdicts, the
+   pool and the invariants proved are kept, so that no candidate is ever
+   checked twice. *)
+let new_round s =
+  let now = Unix.gettimeofday () in
+  Buffer.clear s.thinking_buf ;
+  Buffer.clear s.content_buf ;
+  s.start <- now ;
+  s.last_check <- now ;
+  Hashtbl.reset s.sources ;
+  s.distinct <- 0 ;
+  s.lines <- 0 ; s.line_repeats <- 0 ;
+  s.terms <- 0 ; s.term_repeats <- 0 ; s.rejected <- 0 ;
+  s.base_false <- 0 ; s.base_queries <- 0 ; s.batches <- 0 ;
+  s.broadcast <- 0 ; s.errors <- 0 ;
+  s.first_candidate_at <- None ;
+  s.timeline <- []
+
+let distinct_this_round s = s.distinct
+
+(* At most [n] items of a list, and how many more there are *)
+let at_most n l =
+  let rec take n = function
+    | x :: rest when n > 0 -> x :: take (n - 1) rest
+    | _ -> []
+  in
+  take n l, max 0 (List.length l - n)
+
+(* Distinct texts of [terms], in order *)
+let texts_of s terms =
+  List.fold_left (fun acc t ->
+    match TH.find_opt s.texts t with
+    | Some text when not (List.mem text acc) -> text :: acc
+    | _ -> acc) [] terms
+  |> List.rev
+
+(* How the candidates of the earlier requests were checked, for the next
+   one; empty if there were none. The most recent come first. *)
+let feedback s =
+  let order = s.order in
+  let with_verdict v =
+    List.filter (fun t -> TH.find_opt s.dropped t = Some v) order
+  in
+  let proven = List.filter (fun t -> TH.mem s.proven t) order in
+  let pending = List.filter (fun t -> List.exists (Term.equal t) s.pool) order in
+  let section title items =
+    let items, more = at_most 15 items in
+    if items = [] then []
+    else
+      [ "" ; title ; "" ]
+      @ List.map (fun i -> "- " ^ i) items
+      @ (if more > 0 then [ Printf.sprintf "- (and %d more)" more ] else [])
+  in
+  let unparsed =
+    List.fold_left (fun acc (text, reason) ->
+      if List.mem_assoc text acc then acc else (text, reason) :: acc)
+      [] s.unparsed
+    |> List.rev
+    |> List.map (fun (text, reason) -> Printf.sprintf "%s  (%s)" text reason)
+  in
+  let body =
+    section
+      "Proved invariants. Kind 2 knows them, and they are not enough to \
+       prove the goal:"
+      (texts_of s proven)
+    @ section
+      "True initially but not preserved by every transition, even \
+       together with the goal and the other candidates. A stronger \
+       candidate may make them inductive:"
+      (texts_of s pending)
+    @ section "False in some initial state:"
+      (texts_of s (with_verdict Initially_false))
+    @ section "Rejected by the solver, for instance nonlinear arithmetic:"
+      (texts_of s (with_verdict Rejected_by_solver))
+    @ section "Not understood, with the reason:" unparsed
+  in
+  if body = [] then ""
+  else
+    String.concat "\n"
+      ([ "# Candidates already checked" ; "" ;
+         "Kind 2 checked the candidates of your earlier answers to this \
+          question." ]
+       @ body
+       @ [ "" ;
+           "Give 1 to 5 new candidate invariants, different from all of \
+            these, one per line." ])
+
 (* {1 Report} *)
 
 let summary s =
@@ -372,7 +489,7 @@ let summary s =
       Printf.sprintf "- candidate terms: %d, of which repeated: %d; rejected by the parser: %d"
         s.terms s.term_repeats s.rejected ;
       Printf.sprintf "- distinct candidates checked: %d, false initially: %d, still in the pool: %d"
-        (TH.length s.seen_terms) s.base_false (List.length s.pool) ;
+        s.distinct s.base_false (List.length s.pool) ;
       Printf.sprintf "- solver work: %d base queries, %d step batches, %d errors"
         s.base_queries s.batches s.errors ;
       Printf.sprintf "- invariants broadcast: %d" s.broadcast ;

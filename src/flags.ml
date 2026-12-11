@@ -2739,6 +2739,24 @@ module Llm = struct
     )
   let max_tokens () = !max_tokens
 
+  let rounds_default = 0
+  let rounds = ref rounds_default
+  let _ = add_spec
+    "--llm_rounds"
+    (Arg.Set_int rounds)
+    (fun fmt ->
+      Format.fprintf fmt
+        "@[<v>\
+          Maximal number of requests for one property, 0 for no limit.@ \
+          Each new request tells the model how its earlier candidates@ \
+          were checked. Requests also stop when the property is settled,@ \
+          and after two requests in a row without a new candidate.@ \
+          Default: %d\
+        @]"
+        rounds_default
+    )
+  let rounds () = !rounds
+
   let check_interval_default = 2.0
   let check_interval = ref check_interval_default
   let _ = add_spec
