@@ -1,0 +1,17 @@
+-- A property that BMC + IND + INVGENOS (and the default portfolio) do not
+-- prove within 60 s, but that a single linear invariant settles.
+--
+--
+-- The strengthening x mod 3 = 0 is linear (mod by a constant is in
+-- QF_LIA), so LLMINV's solver checks accept it.
+--
+-- Replay the expected answer without a model:
+--   .\bin\kind2.exe --enable BMC --enable IND --enable INVGENOS --enable LLMINV --llm_replay examples/llm_inv_hard_response.json --llm_usefulness true examples/llm_inv_hard.lus
+node N(go, up: bool) returns (ok: bool);
+var x: int;
+let
+  x = 0 -> if not go then pre x else if up then pre x + 3 else pre x - 6;
+  ok = (x <> 1000);
+  -- check x mod 3 = 0;
+  check ok;
+tel
